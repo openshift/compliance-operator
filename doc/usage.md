@@ -283,6 +283,23 @@ or support is available at `quay.io/compliance-operator/must-gather:latest`:
 $ oc adm must-gather --image=quay.io/compliance-operator/must-gather:latest
 ```
 
+By default the collector gathers **runtime / result** CRs (scans, suites,
+check results, remediations, scan settings/bindings, profile bundles) plus
+operator-namespace pods, logs, and RBAC. Static **catalog** CRDs (`rules`,
+`profiles`, `variables`, `tailoredprofiles`) are skipped because they dominate
+archive size and wall-clock time while rarely changing the RCA for a specific
+scan failure.
+
+To include the full catalogs:
+
+```
+$ oc adm must-gather --image=quay.io/compliance-operator/must-gather:latest \
+    -- env COMPLIANCE_MUST_GATHER_INCLUDE_CATALOGS=1 /usr/bin/gather
+```
+
+If the operator is not installed, the gather exits cleanly so it can be
+composed with other must-gather images without failing the overall run.
+
 ## Metrics
 
 The compliance-operator exposes the following metrics to Prometheus when cluster-monitoring is available.
