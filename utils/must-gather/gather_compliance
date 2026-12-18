@@ -1,70 +1,115 @@
 #!/bin/bash
-set -Euox pipefail
+# Compliance Operator must-gather
+#
+# Default collection focuses on runtime / result CRs and operator namespace
+# artifacts. Static catalog CRDs (rules, profiles, variables, tailoredprofiles)
+# are enormous and rarely needed for support RCA of a specific scan failure;
+# include them only when COMPLIANCE_MUST_GATHER_INCLUDE_CATALOGS=1.
+#
+# Soft-fails when the operator is not installed so combined must-gather runs
+# do not abort the rest of the archive.
+
+set -uo pipefail
 
 COMPONENT="compliance"
 BIN=oc
 LOGS_DIR=${LOGS_DIR:-must-gather-logs}
+OPERATOR_NS="${COMPLIANCE_OPERATOR_NAMESPACE:-openshift-compliance}"
+INCLUDE_CATALOGS="${COMPLIANCE_MUST_GATHER_INCLUDE_CATALOGS:-0}"
 
-# Get API resources
-APIRESOURCES=$(${BIN} get crds -o jsonpath="{.items[*].metadata.name}" | tr ' ' '\n' | grep ${COMPONENT})
+# Catalog CRDs shipped with every ProfileBundle — skip by default (size/time).
+is_catalog_crd() {
+  case "$1" in
+    rules.compliance.openshift.io|\
+    profiles.compliance.openshift.io|\
+    variables.compliance.openshift.io|\
+    tailoredprofiles.compliance.openshift.io)
+      return 0
+      ;;
+  esac
+  return 1
+}
 
-for APIRESOURCE in ${APIRESOURCES[@]}
-do
-  NAMESPACES=$(${BIN} get ${APIRESOURCE} --all-namespaces=true -o jsonpath='{range .items[*]}{@.metadata.namespace}{"\n"}{end}' | uniq)
-  for NAMESPACE in ${NAMESPACES[@]}
-  do
-    mkdir -p ${LOGS_DIR}/${NAMESPACE}/${APIRESOURCE}
-    ${BIN} describe ${APIRESOURCE} -n ${NAMESPACE} > ${LOGS_DIR}/${NAMESPACE}/${APIRESOURCE}/describe.log
-    ${BIN} get ${APIRESOURCE} -n ${NAMESPACE} -o=yaml > ${LOGS_DIR}/${NAMESPACE}/${APIRESOURCE}/get.yaml
+log() {
+  echo "compliance-must-gather: $*"
+}
+
+if ! ${BIN} get ns "${OPERATOR_NS}" -o name >/dev/null 2>&1; then
+  log "INFO: namespace ${OPERATOR_NS} not found; compliance operator not installed — skipping"
+  exit 0
+fi
+
+if ! ${BIN} api-resources --api-group=compliance.openshift.io -o name >/dev/null 2>&1; then
+  log "INFO: compliance.openshift.io APIs not available — skipping"
+  exit 0
+fi
+
+mkdir -p "${LOGS_DIR}"
+
+# Get API resources (CRDs whose name contains "compliance")
+APIRESOURCES=$(${BIN} get crds -o jsonpath="{.items[*].metadata.name}" 2>/dev/null | tr ' ' '\n' | grep "${COMPONENT}" || true)
+
+for APIRESOURCE in ${APIRESOURCES}; do
+  [[ -z "${APIRESOURCE}" ]] && continue
+  if [[ "${INCLUDE_CATALOGS}" != "1" ]] && is_catalog_crd "${APIRESOURCE}"; then
+    log "INFO: skipping catalog CRD ${APIRESOURCE} (set COMPLIANCE_MUST_GATHER_INCLUDE_CATALOGS=1 to include)"
+    continue
+  fi
+
+  NAMESPACES=$(${BIN} get "${APIRESOURCE}" --all-namespaces=true -o jsonpath='{range .items[*]}{@.metadata.namespace}{"\n"}{end}' 2>/dev/null | sort -u || true)
+  for NAMESPACE in ${NAMESPACES}; do
+    [[ -z "${NAMESPACE}" ]] && continue
+    mkdir -p "${LOGS_DIR}/${NAMESPACE}/${APIRESOURCE}"
+    ${BIN} describe "${APIRESOURCE}" -n "${NAMESPACE}" >"${LOGS_DIR}/${NAMESPACE}/${APIRESOURCE}/describe.log" 2>/dev/null || true
+    ${BIN} get "${APIRESOURCE}" -n "${NAMESPACE}" -o=yaml >"${LOGS_DIR}/${NAMESPACE}/${APIRESOURCE}/get.yaml" 2>/dev/null || true
   done
 done
 
 
 # Pod logs, describes
-NAMESPACES=(openshift-compliance)
+NAMESPACES=("${OPERATOR_NS}")
 APIRESOURCES=(configmaps pods routes roles rolebindings serviceaccounts services leases)
 
-for NAMESPACE in ${NAMESPACES[@]}
-do
-  PODS=$(${BIN} get pods -n ${NAMESPACE} -o jsonpath="{.items[*].metadata.name}")
-  mkdir -p ${LOGS_DIR}/${NAMESPACE}/pods
-  for POD in ${PODS[@]}
-  do
-    ${BIN} logs --all-containers=true -n ${NAMESPACE} ${POD} > ${LOGS_DIR}/${NAMESPACE}/pods/${POD}.log
+for NAMESPACE in "${NAMESPACES[@]}"; do
+  PODS=$(${BIN} get pods -n "${NAMESPACE}" -o jsonpath="{.items[*].metadata.name}" 2>/dev/null || true)
+  mkdir -p "${LOGS_DIR}/${NAMESPACE}/pods"
+  for POD in ${PODS}; do
+    [[ -z "${POD}" ]] && continue
+    ${BIN} logs --all-containers=true -n "${NAMESPACE}" "${POD}" >"${LOGS_DIR}/${NAMESPACE}/pods/${POD}.log" 2>/dev/null || true
   done
 
-  for APIRESOURCE in ${APIRESOURCES[@]}
-  do
-    mkdir -p ${LOGS_DIR}/${NAMESPACE}/${APIRESOURCE}
-    ${BIN} describe ${APIRESOURCE} -n ${NAMESPACE} > ${LOGS_DIR}/${NAMESPACE}/${APIRESOURCE}/describe.log
-    ${BIN} get ${APIRESOURCE} -n ${NAMESPACE} -o=yaml > ${LOGS_DIR}/${NAMESPACE}/${APIRESOURCE}/get.yaml
+  for APIRESOURCE in "${APIRESOURCES[@]}"; do
+    mkdir -p "${LOGS_DIR}/${NAMESPACE}/${APIRESOURCE}"
+    ${BIN} describe "${APIRESOURCE}" -n "${NAMESPACE}" >"${LOGS_DIR}/${NAMESPACE}/${APIRESOURCE}/describe.log" 2>/dev/null || true
+    ${BIN} get "${APIRESOURCE}" -n "${NAMESPACE}" -o=yaml >"${LOGS_DIR}/${NAMESPACE}/${APIRESOURCE}/get.yaml" 2>/dev/null || true
   done
 done
 
 
 # Clusterroles and clusterrolebindings
 KEY="compliance"
-NAMESPACE="openshift-compliance"
+NAMESPACE="${OPERATOR_NS}"
 APIRESOURCES=(clusterroles clusterrolebindings)
 
-for APIRESOURCE in ${APIRESOURCES[@]}
-do
-  NAMES=$(${BIN} get ${APIRESOURCE} -o jsonpath="{.items[*].metadata.name}" | tr ' ' '\n' | grep ${KEY})
-  for NAME in ${NAMES[@]}
-  do
-    mkdir -p ${LOGS_DIR}/${NAMESPACE}/${APIRESOURCE}
-    ${BIN} describe ${APIRESOURCE} ${NAME} > ${LOGS_DIR}/${NAMESPACE}/${APIRESOURCE}/${NAME}-describe.log
-    ${BIN} get ${APIRESOURCE} ${NAME} -o=yaml > ${LOGS_DIR}/${NAMESPACE}/${APIRESOURCE}/${NAME}.yaml
+for APIRESOURCE in "${APIRESOURCES[@]}"; do
+  NAMES=$(${BIN} get "${APIRESOURCE}" -o jsonpath="{.items[*].metadata.name}" 2>/dev/null | tr ' ' '\n' | grep "${KEY}" || true)
+  for NAME in ${NAMES}; do
+    [[ -z "${NAME}" ]] && continue
+    mkdir -p "${LOGS_DIR}/${NAMESPACE}/${APIRESOURCE}"
+    ${BIN} describe "${APIRESOURCE}" "${NAME}" >"${LOGS_DIR}/${NAMESPACE}/${APIRESOURCE}/${NAME}-describe.log" 2>/dev/null || true
+    ${BIN} get "${APIRESOURCE}" "${NAME}" -o=yaml >"${LOGS_DIR}/${NAMESPACE}/${APIRESOURCE}/${NAME}.yaml" 2>/dev/null || true
   done
 done
 
 
 # Operator pods
-PODS=$(${BIN} get pods -n ${NAMESPACE} -o jsonpath="{.items[*].metadata.name}" | tr ' ' '\n' | grep ${KEY})
-mkdir -p ${LOGS_DIR}/${NAMESPACE}/pods
-for POD in ${PODS[@]}
-do
-  ${BIN} logs --all-containers=true -n ${NAMESPACE} ${POD} > ${LOGS_DIR}/${NAMESPACE}/pods/${POD}.log
-  ${BIN} describe pods ${POD} -n ${NAMESPACE} > ${LOGS_DIR}/${NAMESPACE}/pods/${POD}-describe.log
-  ${BIN} get pods ${POD} -n ${NAMESPACE} -o=yaml > ${LOGS_DIR}/${NAMESPACE}/pods/${POD}.yaml
+PODS=$(${BIN} get pods -n "${NAMESPACE}" -o jsonpath="{.items[*].metadata.name}" 2>/dev/null | tr ' ' '\n' | grep "${KEY}" || true)
+mkdir -p "${LOGS_DIR}/${NAMESPACE}/pods"
+for POD in ${PODS}; do
+  [[ -z "${POD}" ]] && continue
+  ${BIN} logs --all-containers=true -n "${NAMESPACE}" "${POD}" >"${LOGS_DIR}/${NAMESPACE}/pods/${POD}.log" 2>/dev/null || true
+  ${BIN} describe pods "${POD}" -n "${NAMESPACE}" >"${LOGS_DIR}/${NAMESPACE}/pods/${POD}-describe.log" 2>/dev/null || true
+  ${BIN} get pods "${POD}" -n "${NAMESPACE}" -o=yaml >"${LOGS_DIR}/${NAMESPACE}/pods/${POD}.yaml" 2>/dev/null || true
 done
+
+log "collection completed (INCLUDE_CATALOGS=${INCLUDE_CATALOGS})"
